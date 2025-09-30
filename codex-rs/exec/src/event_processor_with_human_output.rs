@@ -596,6 +596,14 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             EventMsg::UserMessage(_) => {}
             EventMsg::EnteredReviewMode(_) => {}
             EventMsg::ExitedReviewMode(_) => {}
+            EventMsg::CriticReviewBegin(_) => {}
+            EventMsg::CriticReviewComplete(_) => {}
+            EventMsg::CriticInterventionRequired(_) => {}
+            EventMsg::PlanGenerationBegin(_) => {}
+            EventMsg::PlanProposed(_) => {}
+            EventMsg::PlanApproved(_) => {}
+            EventMsg::PlanStepComplete(_) => {}
+            EventMsg::PlanExecutionComplete(_) => {}
         }
         CodexStatus::Running
     }

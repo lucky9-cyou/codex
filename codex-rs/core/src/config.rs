@@ -1,8 +1,11 @@
 use crate::config_profile::ConfigProfile;
+use crate::config_types::CriticAgentToml;
+use crate::config_types::CriticPriority;
 use crate::config_types::History;
 use crate::config_types::McpServerConfig;
 use crate::config_types::McpServerTransportConfig;
 use crate::config_types::Notifications;
+use crate::config_types::PlannerAgentToml;
 use crate::config_types::ReasoningSummaryFormat;
 use crate::config_types::SandboxWorkspaceWrite;
 use crate::config_types::ShellEnvironmentPolicy;
@@ -199,6 +202,44 @@ pub struct Config {
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
     pub disable_paste_burst: bool,
+
+    /// Critic agent configuration. When enabled, a critic reviews coding turns.
+    pub critic_agent: CriticAgentConfig,
+
+    /// Planner agent configuration. When enabled, tasks are broken into plans.
+    pub planner_agent: PlannerAgentConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CriticAgentConfig {
+    pub enabled: bool,
+    pub prompt_path: Option<PathBuf>,
+    pub allow_tool_usage: bool,
+    pub auto_pause_on_findings: bool,
+    pub intervention_priority: Option<CriticPriority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerAgentConfig {
+    pub enabled: bool,
+    pub model: String,
+    pub prompt_path: Option<PathBuf>,
+    pub require_approval: bool,
+    pub max_iterations: u8,
+    pub auto_expand_subtasks: bool,
+}
+
+impl Default for PlannerAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: OPENAI_DEFAULT_MODEL.to_string(),
+            prompt_path: None,
+            require_approval: true,
+            max_iterations: 3,
+            auto_expand_subtasks: false,
+        }
+    }
 }
 
 impl Config {
@@ -719,6 +760,12 @@ pub struct ConfigToml {
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
     pub disable_paste_burst: Option<bool>,
+
+    #[serde(default)]
+    pub critic_agent: CriticAgentToml,
+
+    #[serde(default)]
+    pub planner_agent: PlannerAgentToml,
 }
 
 impl From<ConfigToml> for UserSavedConfig {
@@ -859,6 +906,11 @@ pub struct ConfigOverrides {
     pub include_view_image_tool: Option<bool>,
     pub show_raw_agent_reasoning: Option<bool>,
     pub tools_web_search_request: Option<bool>,
+    pub critic_agent_enabled: Option<bool>,
+    pub critic_agent_prompt_path: Option<PathBuf>,
+    pub critic_agent_allow_tool_usage: Option<bool>,
+    pub critic_agent_auto_pause_on_findings: Option<bool>,
+    pub critic_agent_intervention_priority: Option<CriticPriority>,
 }
 
 impl Config {
@@ -887,6 +939,11 @@ impl Config {
             include_view_image_tool,
             show_raw_agent_reasoning,
             tools_web_search_request: override_tools_web_search_request,
+            critic_agent_enabled: override_critic_enabled,
+            critic_agent_prompt_path: override_critic_prompt_path,
+            critic_agent_allow_tool_usage: override_critic_allow_tools,
+            critic_agent_auto_pause_on_findings: override_critic_auto_pause,
+            critic_agent_intervention_priority: override_critic_priority,
         } = overrides;
 
         let active_profile_name = config_profile_key
@@ -960,6 +1017,26 @@ impl Config {
             .or(cfg.tools.as_ref().and_then(|t| t.view_image))
             .unwrap_or(true);
 
+        let critic_agent_defaults = cfg.critic_agent.clone();
+        let critic_enabled = override_critic_enabled.unwrap_or(critic_agent_defaults.enabled);
+        let critic_prompt_path =
+            override_critic_prompt_path.or(critic_agent_defaults.prompt_path.clone());
+        let critic_allow_tool_usage =
+            override_critic_allow_tools.unwrap_or(critic_agent_defaults.allow_tool_usage);
+        let critic_auto_pause_on_findings =
+            override_critic_auto_pause.unwrap_or(critic_agent_defaults.auto_pause_on_findings);
+        let critic_priority =
+            override_critic_priority.or(critic_agent_defaults.intervention_priority);
+
+        let critic_agent = CriticAgentConfig {
+            enabled: critic_enabled,
+            prompt_path: critic_prompt_path,
+            allow_tool_usage: critic_allow_tool_usage,
+            auto_pause_on_findings: critic_auto_pause_on_findings,
+            intervention_priority: critic_priority,
+        };
+
+        // Planner agent configuration
         let model = model
             .or(config_profile.model)
             .or(cfg.model)
@@ -967,6 +1044,22 @@ impl Config {
 
         let mut model_family =
             find_family_for_model(&model).unwrap_or_else(|| derive_default_model_family(&model));
+
+        // Planner agent configuration (after model is resolved)
+        let planner_agent_defaults = cfg.planner_agent;
+        let planner_model = planner_agent_defaults
+            .model
+            .clone()
+            .unwrap_or_else(|| model.clone());
+
+        let planner_agent = PlannerAgentConfig {
+            enabled: planner_agent_defaults.enabled,
+            model: planner_model,
+            prompt_path: planner_agent_defaults.prompt_path.clone(),
+            require_approval: planner_agent_defaults.require_approval,
+            max_iterations: planner_agent_defaults.max_iterations,
+            auto_expand_subtasks: planner_agent_defaults.auto_expand_subtasks,
+        };
 
         if let Some(supports_reasoning_summaries) = cfg.model_supports_reasoning_summaries {
             model_family.supports_reasoning_summaries = supports_reasoning_summaries;
@@ -1068,6 +1161,8 @@ impl Config {
                 .as_ref()
                 .map(|t| t.notifications.clone())
                 .unwrap_or_default(),
+            critic_agent,
+            planner_agent,
         };
         Ok(config)
     }
@@ -1809,6 +1904,13 @@ model_verbosity = "high"
                 active_profile: Some("o3".to_string()),
                 disable_paste_burst: false,
                 tui_notifications: Default::default(),
+                critic_agent: Default::default(),
+                planner_agent: PlannerAgentConfig {
+                    model: "o3".to_string(),
+                    require_approval: false,
+                    max_iterations: 0,
+                    ..Default::default()
+                },
             },
             o3_profile_config
         );
@@ -1868,6 +1970,13 @@ model_verbosity = "high"
             active_profile: Some("gpt3".to_string()),
             disable_paste_burst: false,
             tui_notifications: Default::default(),
+            critic_agent: Default::default(),
+            planner_agent: PlannerAgentConfig {
+                model: "gpt-3.5-turbo".to_string(),
+                require_approval: false,
+                max_iterations: 0,
+                ..Default::default()
+            },
         };
 
         assert_eq!(expected_gpt3_profile_config, gpt3_profile_config);
@@ -1942,6 +2051,13 @@ model_verbosity = "high"
             active_profile: Some("zdr".to_string()),
             disable_paste_burst: false,
             tui_notifications: Default::default(),
+            critic_agent: Default::default(),
+            planner_agent: PlannerAgentConfig {
+                model: "o3".to_string(),
+                require_approval: false,
+                max_iterations: 0,
+                ..Default::default()
+            },
         };
 
         assert_eq!(expected_zdr_profile_config, zdr_profile_config);
@@ -2002,6 +2118,13 @@ model_verbosity = "high"
             active_profile: Some("gpt5".to_string()),
             disable_paste_burst: false,
             tui_notifications: Default::default(),
+            critic_agent: Default::default(),
+            planner_agent: PlannerAgentConfig {
+                model: "gpt-5".to_string(),
+                require_approval: false,
+                max_iterations: 0,
+                ..Default::default()
+            },
         };
 
         assert_eq!(expected_gpt5_profile_config, gpt5_profile_config);

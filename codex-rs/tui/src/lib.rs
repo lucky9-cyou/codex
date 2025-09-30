@@ -38,6 +38,7 @@ mod citation_regex;
 mod cli;
 mod clipboard_paste;
 mod color;
+mod critic_cell;
 pub mod custom_terminal;
 mod diff_render;
 mod exec_cell;
@@ -54,6 +55,7 @@ mod markdown_render;
 mod markdown_stream;
 pub mod onboarding;
 mod pager_overlay;
+mod plan_cell;
 mod render;
 mod resume_picker;
 mod session_log;
@@ -140,6 +142,11 @@ pub async fn run_main(
         include_view_image_tool: None,
         show_raw_agent_reasoning: cli.oss.then_some(true),
         tools_web_search_request: cli.web_search.then_some(true),
+        critic_agent_enabled: None,
+        critic_agent_prompt_path: None,
+        critic_agent_allow_tool_usage: None,
+        critic_agent_auto_pause_on_findings: None,
+        critic_agent_intervention_priority: None,
     };
     let raw_overrides = cli.config_overrides.raw_overrides.clone();
     let overrides_cli = codex_common::CliConfigOverrides { raw_overrides };

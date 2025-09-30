@@ -5,6 +5,7 @@ mod review;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tracing::info;
 use tracing::trace;
 
 use crate::codex::Session;
@@ -22,6 +23,22 @@ use crate::state::TaskKind;
 pub(crate) use compact::CompactTask;
 pub(crate) use regular::RegularTask;
 pub(crate) use review::ReviewTask;
+
+/// Hook to trigger critic review after a task completes.
+///
+/// Should be called from `on_task_finished` before emitting TaskComplete.
+pub(crate) async fn maybe_run_critic(
+    session: Arc<Session>,
+    client: &crate::client::ModelClient,
+    critic_config: crate::config::CriticAgentConfig,
+    sub_id: String,
+    last_agent_message: Option<String>,
+) -> bool {
+    // Import critic module
+    use crate::critic::run_critic_review;
+
+    run_critic_review(session, client, critic_config, sub_id, last_agent_message).await
+}
 
 /// Thin wrapper that exposes the parts of [`Session`] task runners need.
 #[derive(Clone)]
@@ -60,6 +77,7 @@ impl Session {
     pub async fn spawn_task<T: SessionTask>(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
+        critic_config: crate::config::CriticAgentConfig,
         sub_id: String,
         input: Vec<InputItem>,
         task: T,
@@ -74,13 +92,16 @@ impl Session {
             let ctx = Arc::clone(&turn_context);
             let task_for_run = Arc::clone(&task);
             let sub_clone = sub_id.clone();
+            let critic_cfg = critic_config.clone();
+            let client = ctx.client.clone();
             tokio::spawn(async move {
                 let last_agent_message = task_for_run
                     .run(Arc::clone(&session_ctx), ctx, sub_clone.clone(), input)
                     .await;
                 // Emit completion uniformly from spawn site so all tasks share the same lifecycle.
                 let sess = session_ctx.clone_session();
-                sess.on_task_finished(sub_clone, last_agent_message).await;
+                sess.on_task_finished(sub_clone, &client, critic_cfg, last_agent_message)
+                    .await;
             })
             .abort_handle()
         };
@@ -102,20 +123,71 @@ impl Session {
     pub async fn on_task_finished(
         self: &Arc<Self>,
         sub_id: String,
+        client: &crate::client::ModelClient,
+        critic_config: crate::config::CriticAgentConfig,
         last_agent_message: Option<String>,
     ) {
-        let mut active = self.active_turn.lock().await;
-        if let Some(at) = active.as_mut()
-            && at.remove_task(&sub_id)
-        {
-            *active = None;
+        // Run critic review if enabled, before emitting TaskComplete
+        let intervention_required = maybe_run_critic(
+            Arc::clone(self),
+            client,
+            critic_config,
+            sub_id.clone(),
+            last_agent_message.clone(),
+        )
+        .await;
+
+        // Only emit TaskComplete if critic doesn't require intervention
+        if !intervention_required {
+            let mut active = self.active_turn.lock().await;
+            if let Some(at) = active.as_mut()
+                && at.remove_task(&sub_id)
+            {
+                *active = None;
+            }
+            drop(active);
+
+            // Check if this task is part of a plan - if so, trigger next step
+            if let Some(plan_id) = self.get_plan_for_task(&sub_id).await {
+                info!(sub_id = %sub_id, plan_id = %plan_id, "Task completed as part of plan");
+
+                // Extract step ID from submission ID (format: "plan-id-step-id")
+                if let Some(step_id) = sub_id.split('-').last() {
+                    // Emit step complete event
+                    self.send_event(Event {
+                        id: sub_id.clone(),
+                        msg: EventMsg::PlanStepComplete(crate::protocol::PlanStepCompleteEvent {
+                            plan_id: plan_id.clone(),
+                            step_id: step_id.to_string(),
+                            success: true,
+                        }),
+                    })
+                    .await;
+
+                    // Mark step complete and potentially trigger next step
+                    self.mark_step_complete(&plan_id, step_id).await;
+
+                    // TODO: Trigger next step execution
+                    // This requires access to config and turn_context which we don't have here
+                    // For now, the step completion event is emitted, but next step won't auto-execute
+                    // This will be fixed by storing config/context in plan execution state
+                }
+            }
+
+            let event = Event {
+                id: sub_id,
+                msg: EventMsg::TaskComplete(TaskCompleteEvent { last_agent_message }),
+            };
+            self.send_event(event).await;
+        } else {
+            // Critic requires intervention - pause here
+            // TaskComplete will be emitted later when user approves via CriticApproval
+            info!(sub_id = %sub_id, "Task paused pending critic approval");
+
+            // Store the pending completion info for later
+            self.store_pending_critic_approval(sub_id, last_agent_message)
+                .await;
         }
-        drop(active);
-        let event = Event {
-            id: sub_id,
-            msg: EventMsg::TaskComplete(TaskCompleteEvent { last_agent_message }),
-        };
-        self.send_event(event).await;
     }
 
     async fn register_new_active_task(&self, sub_id: String, task: RunningTask) {

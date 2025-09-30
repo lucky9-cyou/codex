@@ -105,6 +105,7 @@ use crate::protocol::SandboxPolicy;
 use crate::protocol::SessionConfiguredEvent;
 use crate::protocol::StreamErrorEvent;
 use crate::protocol::Submission;
+use crate::protocol::TaskCompleteEvent;
 use crate::protocol::TokenCountEvent;
 use crate::protocol::TokenUsage;
 use crate::protocol::TurnDiffEvent;
@@ -209,6 +210,8 @@ impl Codex {
         let conversation_id = session.conversation_id;
 
         // This task will run until Op::Shutdown is received.
+        error!("🚀 Spawning submission_loop with config: planner={}, critic={}", 
+               config.planner_agent.enabled, config.critic_agent.enabled);
         tokio::spawn(submission_loop(session, turn_context, config, rx_sub));
         let codex = Codex {
             next_id: AtomicU64::new(0),
@@ -536,6 +539,104 @@ impl Session {
     }
 
     /// Persist the event to rollout and send it to clients.
+    /// Store active planning session for approval.
+    pub(crate) async fn store_planning_session(
+        &self,
+        planning_session: crate::planner::PlanningSession,
+    ) {
+        let mut state = self.state.lock().await;
+        state.active_planning_session = Some(planning_session);
+    }
+
+    /// Take pending critic approval state.
+    pub(crate) async fn take_pending_critic_approval(
+        &self,
+    ) -> Option<crate::state::PendingCriticApproval> {
+        let mut state = self.state.lock().await;
+        state.pending_critic_approval.take()
+    }
+
+    /// Store pending critic approval.
+    pub(crate) async fn store_pending_critic_approval(
+        &self,
+        sub_id: String,
+        last_agent_message: Option<String>,
+    ) {
+        let mut state = self.state.lock().await;
+        state.pending_critic_approval = Some(crate::state::PendingCriticApproval {
+            sub_id,
+            last_agent_message,
+        });
+    }
+
+    /// Store plan execution state.
+    pub(crate) async fn store_plan_execution_state(
+        &self,
+        plan_id: String,
+        steps: Vec<crate::protocol::PlanStep>,
+    ) {
+        let mut state = self.state.lock().await;
+        state.active_plan_execution = Some(crate::state::ActivePlanExecution {
+            plan_id,
+            remaining_steps: steps,
+            completed_steps: vec![],
+        });
+    }
+
+    /// Get plan execution state.
+    pub(crate) async fn get_plan_execution_state(
+        &self,
+        _plan_id: &str,
+    ) -> Option<crate::state::ActivePlanExecution> {
+        let state = self.state.lock().await;
+        state.active_plan_execution.clone()
+    }
+
+    /// Mark a step as complete in the plan.
+    #[allow(dead_code)]
+    pub(crate) async fn mark_step_complete(&self, _plan_id: &str, step_id: &str) {
+        let mut state = self.state.lock().await;
+        if let Some(exec) = &mut state.active_plan_execution {
+            exec.completed_steps.push(step_id.to_string());
+        }
+    }
+
+    /// Clear plan execution state.
+    pub(crate) async fn clear_plan_execution(&self, _plan_id: &str) {
+        let mut state = self.state.lock().await;
+        state.active_plan_execution = None;
+    }
+
+    /// Map a task to its parent plan.
+    pub(crate) async fn map_task_to_plan(&self, task_id: String, plan_id: String) {
+        let mut state = self.state.lock().await;
+        state.task_to_plan_map.insert(task_id, plan_id);
+    }
+
+    /// Get the plan ID for a task.
+    pub(crate) async fn get_plan_for_task(&self, task_id: &str) -> Option<String> {
+        let state = self.state.lock().await;
+        state.task_to_plan_map.get(task_id).cloned()
+    }
+
+    /// Take the active planning session (consumes it).
+    pub(crate) async fn take_planning_session(
+        &self,
+        _plan_id: &str,
+    ) -> Option<crate::planner::PlanningSession> {
+        let mut state = self.state.lock().await;
+        state.active_planning_session.take()
+    }
+
+    /// Get mutable reference to planning session.
+    pub(crate) async fn get_planning_session_mut(
+        &self,
+        _plan_id: &str,
+    ) -> Option<crate::planner::PlanningSession> {
+        let mut state = self.state.lock().await;
+        state.active_planning_session.take()
+    }
+
     pub(crate) async fn send_event(&self, event: Event) {
         // Persist the event into rollout (recorder filters as needed)
         let rollout_items = vec![RolloutItem::EventMsg(event.msg.clone())];
@@ -1083,6 +1184,7 @@ async fn submission_loop(
     // To break out of this loop, send Op::Shutdown.
     while let Ok(sub) = rx_sub.recv().await {
         debug!(?sub, "Submission");
+        error!("🚨 SUBMISSION RECEIVED: {:?}", std::mem::discriminant(&sub.op));
         match sub.op {
             Op::Interrupt => {
                 sess.interrupt_task().await;
@@ -1176,11 +1278,75 @@ async fn submission_loop(
                 }
             }
             Op::UserInput { items } => {
+                // Check if planner is enabled and should handle this
+                info!("UserInput received, planner enabled: {}", config.planner_agent.enabled);
+                if config.planner_agent.enabled && !items.is_empty() {
+                    info!("Attempting to route to planner...");
+                    // Extract text from items to send to planner
+                    let task_description = items
+                        .iter()
+                        .filter_map(|item| match item {
+                            InputItem::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+
+                    if !task_description.is_empty() {
+                        info!("Task description extracted: {}", task_description);
+                        // Route to planner
+                        let planner_prompt = match crate::planner::load_planner_prompt(
+                            &config.planner_agent,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                error!(error = ?e, "Failed to load planner prompt, falling back to direct execution");
+                                // Fallback to direct execution
+                                sess.spawn_task(
+                                    Arc::clone(&turn_context),
+                                    config.critic_agent.clone(),
+                                    sub.id,
+                                    items,
+                                    RegularTask,
+                                )
+                                .await;
+                                continue;
+                            }
+                        };
+
+                        match crate::planner::generate_plan(
+                            sess.clone(),
+                            &turn_context.client,
+                            planner_prompt,
+                            task_description,
+                            None, // No context for now
+                        )
+                        .await
+                        {
+                            Ok(planning_session) => {
+                                info!("Plan generation succeeded, storing session");
+                                sess.store_planning_session(planning_session).await;
+                                continue;
+                            }
+                            Err(e) => {
+                                error!("Plan generation FAILED: {:?}, falling back to direct execution", e);
+                                // Fallback
+                            }
+                        }
+                    }
+                }
+
                 // attempt to inject input into current task
                 if let Err(items) = sess.inject_input(items).await {
                     // no current task, spawn a new one
-                    sess.spawn_task(Arc::clone(&turn_context), sub.id, items, RegularTask)
-                        .await;
+                    sess.spawn_task(
+                        Arc::clone(&turn_context),
+                        config.critic_agent.clone(),
+                        sub.id,
+                        items,
+                        RegularTask,
+                    )
+                    .await;
                 }
             }
             Op::UserTurn {
@@ -1193,6 +1359,79 @@ async fn submission_loop(
                 summary,
                 final_output_json_schema,
             } => {
+                // Check if planner is enabled and should handle this
+                error!("🔥 DEBUG: UserTurn handler reached! Planner enabled: {}", config.planner_agent.enabled);
+                info!("UserTurn received, planner enabled: {}", config.planner_agent.enabled);
+                if config.planner_agent.enabled && !items.is_empty() {
+                    info!("Attempting to route UserTurn to planner...");
+                    // Extract text from items
+                    let task_description = items
+                        .iter()
+                        .filter_map(|item| match item {
+                            InputItem::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+
+                    if !task_description.is_empty() {
+                        info!("Task description for planner: {}", task_description);
+                        
+                        // Build a client for this turn with the provided model
+                        let provider = turn_context.client.get_provider();
+                        let auth_manager = turn_context.client.get_auth_manager();
+                        let model_family = find_family_for_model(&model)
+                            .unwrap_or_else(|| config.model_family.clone());
+
+                        let mut per_turn_config = (*config).clone();
+                        per_turn_config.model = model.clone();
+                        per_turn_config.model_family = model_family.clone();
+
+                        let client = ModelClient::new(
+                            Arc::new(per_turn_config.clone()),
+                            auth_manager,
+                            provider,
+                            effort,
+                            summary,
+                            sess.conversation_id,
+                        );
+
+                        // Load planner prompt
+                        let planner_prompt = match crate::planner::load_planner_prompt(
+                            &config.planner_agent,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                error!(error = ?e, "Failed to load planner prompt, falling back");
+                                // Continue to normal execution below
+                                String::new()
+                            }
+                        };
+
+                        if !planner_prompt.is_empty() {
+                            match crate::planner::generate_plan(
+                                sess.clone(),
+                                &client,
+                                planner_prompt,
+                                task_description,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(planning_session) => {
+                                    info!("Plan generated successfully, storing session");
+                                    sess.store_planning_session(planning_session).await;
+                                    continue; // Skip normal execution
+                                }
+                                Err(e) => {
+                                    error!("Plan generation failed: {:?}, falling back", e);
+                                    // Fall through to normal execution
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // attempt to inject input into current task
                 if let Err(items) = sess.inject_input(items).await {
                     // Derive a fresh TurnContext for this turn using the provided overrides.
@@ -1257,8 +1496,14 @@ async fn submission_loop(
                     turn_context = Arc::new(fresh_turn_context);
 
                     // no current task, spawn a new one with the per-turn context
-                    sess.spawn_task(Arc::clone(&turn_context), sub.id, items, RegularTask)
-                        .await;
+                    sess.spawn_task(
+                        Arc::clone(&turn_context),
+                        config.critic_agent.clone(),
+                        sub.id,
+                        items,
+                        RegularTask,
+                    )
+                    .await;
                 }
             }
             Op::ExecApproval { id, decision } => match decision {
@@ -1356,8 +1601,14 @@ async fn submission_loop(
                     }])
                     .await
                 {
-                    sess.spawn_task(Arc::clone(&turn_context), sub.id, items, CompactTask)
-                        .await;
+                    sess.spawn_task(
+                        Arc::clone(&turn_context),
+                        config.critic_agent.clone(),
+                        sub.id,
+                        items,
+                        CompactTask,
+                    )
+                    .await;
                 }
             }
             Op::Shutdown => {
@@ -1426,6 +1677,160 @@ async fn submission_loop(
                     review_request,
                 )
                 .await;
+            }
+            Op::GeneratePlan {
+                task_description,
+                context,
+            } => {
+                // Check if planner is enabled
+                if !config.planner_agent.enabled {
+                    // Fallback: treat as regular UserInput
+                    sess.spawn_task(
+                        Arc::clone(&turn_context),
+                        config.critic_agent.clone(),
+                        sub.id,
+                        vec![InputItem::Text {
+                            text: task_description,
+                        }],
+                        RegularTask,
+                    )
+                    .await;
+                } else {
+                    // Load planner prompt and generate plan
+                    let planner_prompt =
+                        match crate::planner::load_planner_prompt(&config.planner_agent) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                error!(error = ?e, "Failed to load planner prompt");
+                                // Fallback to direct execution
+                                sess.spawn_task(
+                                    Arc::clone(&turn_context),
+                                    config.critic_agent.clone(),
+                                    sub.id,
+                                    vec![InputItem::Text {
+                                        text: task_description,
+                                    }],
+                                    RegularTask,
+                                )
+                                .await;
+                                continue;
+                            }
+                        };
+
+                    // Generate plan
+                    match crate::planner::generate_plan(
+                        sess.clone(),
+                        &turn_context.client,
+                        planner_prompt,
+                        task_description,
+                        context,
+                    )
+                    .await
+                    {
+                        Ok(planning_session) => {
+                            sess.store_planning_session(planning_session).await;
+                        }
+                        Err(e) => {
+                            error!(error = ?e, "Plan generation failed");
+                        }
+                    }
+                }
+            }
+            Op::PlanApproval {
+                plan_id,
+                decision,
+                feedback,
+            } => {
+                use crate::protocol::PlanDecision;
+
+                match decision {
+                    PlanDecision::Approve => {
+                        if let Some(mut planning_session) =
+                            sess.take_planning_session(&plan_id).await
+                        {
+                            if let Some(plan) = planning_session.current_plan.take() {
+                                // Execute the approved plan
+                                crate::plan_execution::execute_plan(
+                                    sess.clone(),
+                                    config.clone(),
+                                    Arc::clone(&turn_context),
+                                    plan,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    PlanDecision::RequestChanges => {
+                        if let Some(mut planning_session) =
+                            sess.get_planning_session_mut(&plan_id).await
+                        {
+                            if let Some(fb) = feedback {
+                                if let Err(e) = crate::planner::refine_plan(
+                                    sess.clone(),
+                                    &turn_context.client,
+                                    &mut planning_session,
+                                    fb,
+                                    config.planner_agent.max_iterations,
+                                )
+                                .await
+                                {
+                                    error!(error = ?e, "Plan refinement failed");
+                                }
+                                // Store updated session
+                                sess.store_planning_session(planning_session).await;
+                            }
+                        }
+                    }
+                    PlanDecision::Reject => {
+                        // Clear planning session
+                        let _ = sess.take_planning_session(&plan_id).await;
+                    }
+                }
+            }
+            Op::CriticApproval { id, decision } => {
+                use crate::protocol::CriticDecision;
+
+                match decision {
+                    CriticDecision::ContinueAnyway => {
+                        info!(sub_id = %id, "User approved continuing despite critic findings");
+
+                        // Retrieve pending task and emit delayed TaskComplete
+                        let pending = sess.take_pending_critic_approval().await;
+
+                        if let Some(pending) = pending {
+                            // Clear active turn
+                            let mut active = sess.active_turn.lock().await;
+                            if let Some(at) = active.as_mut()
+                                && at.remove_task(&pending.sub_id)
+                            {
+                                *active = None;
+                            }
+                            drop(active);
+
+                            // Emit the delayed TaskComplete
+                            sess.send_event(Event {
+                                id: pending.sub_id,
+                                msg: EventMsg::TaskComplete(TaskCompleteEvent {
+                                    last_agent_message: pending.last_agent_message,
+                                }),
+                            })
+                            .await;
+                        }
+                    }
+                    CriticDecision::AbortTurn => {
+                        // Clear pending and abort
+                        let _ = sess.take_pending_critic_approval().await;
+
+                        sess.interrupt_task().await;
+                    }
+                    CriticDecision::RetryWithFix => {
+                        info!(sub_id = %id, "User requested retry with fix");
+                        // For now, just abort - full retry logic needs more work
+                        let _ = sess.take_pending_critic_approval().await;
+
+                        sess.interrupt_task().await;
+                    }
+                }
             }
             _ => {
                 // Ignore unknown ops; enum is non_exhaustive to allow extensions.
@@ -1503,7 +1908,14 @@ async fn spawn_review_thread(
 
     // Clone sub_id for the upcoming announcement before moving it into the task.
     let sub_id_for_event = sub_id.clone();
-    sess.spawn_task(tc.clone(), sub_id, input, ReviewTask).await;
+    sess.spawn_task(
+        tc.clone(),
+        config.critic_agent.clone(),
+        sub_id,
+        input,
+        ReviewTask,
+    )
+    .await;
 
     // Announce entering review mode so UIs can switch modes.
     sess.send_event(Event {
@@ -3535,6 +3947,7 @@ mod tests {
         }];
         sess.spawn_task(
             Arc::clone(&tc),
+            Default::default(), // critic_agent config
             sub_id.clone(),
             input,
             NeverEndingTask(TaskKind::Regular),
@@ -3560,6 +3973,7 @@ mod tests {
         }];
         sess.spawn_task(
             Arc::clone(&tc),
+            Default::default(), // critic_agent config
             sub_id.clone(),
             input,
             NeverEndingTask(TaskKind::Review),

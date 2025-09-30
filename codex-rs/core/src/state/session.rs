@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use codex_protocol::models::ResponseItem;
 
 use crate::conversation_history::ConversationHistory;
+use crate::planner::PlanningSession;
 use crate::protocol::RateLimitSnapshot;
 use crate::protocol::TokenUsage;
 use crate::protocol::TokenUsageInfo;
@@ -16,6 +17,29 @@ pub(crate) struct SessionState {
     pub(crate) history: ConversationHistory,
     pub(crate) token_info: Option<TokenUsageInfo>,
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
+    /// Active planning session awaiting approval
+    pub(crate) active_planning_session: Option<PlanningSession>,
+    /// Pending task completion awaiting critic approval
+    pub(crate) pending_critic_approval: Option<PendingCriticApproval>,
+    /// Active plan execution state
+    pub(crate) active_plan_execution: Option<ActivePlanExecution>,
+    /// Map from task submission ID to plan ID (for tracking plan steps)
+    pub(crate) task_to_plan_map: std::collections::HashMap<String, String>,
+}
+
+/// State for an executing plan
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePlanExecution {
+    pub plan_id: String,
+    pub remaining_steps: Vec<crate::protocol::PlanStep>,
+    pub completed_steps: Vec<String>,
+}
+
+/// Information about a task awaiting critic approval before completion
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCriticApproval {
+    pub sub_id: String,
+    pub last_agent_message: Option<String>,
 }
 
 impl SessionState {

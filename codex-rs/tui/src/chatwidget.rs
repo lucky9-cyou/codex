@@ -56,6 +56,7 @@ use ratatui::widgets::Widget;
 use ratatui::widgets::WidgetRef;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::debug;
+use tracing::info;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
@@ -221,6 +222,8 @@ pub(crate) struct ChatWidget {
     codex_op_tx: UnboundedSender<Op>,
     bottom_pane: BottomPane,
     active_cell: Option<Box<dyn HistoryCell>>,
+    active_plan_cell: Option<crate::plan_cell::PlanCell>,
+    active_critic_cell: Option<crate::critic_cell::CriticCell>,
     config: Config,
     auth_manager: Arc<AuthManager>,
     session_header: SessionHeader,
@@ -888,6 +891,8 @@ impl ChatWidget {
                 disable_paste_burst: config.disable_paste_burst,
             }),
             active_cell: None,
+            active_plan_cell: None,
+            active_critic_cell: None,
             config: config.clone(),
             auth_manager,
             session_header: SessionHeader::new(config.model),
@@ -950,6 +955,8 @@ impl ChatWidget {
                 disable_paste_burst: config.disable_paste_burst,
             }),
             active_cell: None,
+            active_plan_cell: None,
+            active_critic_cell: None,
             config: config.clone(),
             auth_manager,
             session_header: SessionHeader::new(config.model),
@@ -987,6 +994,120 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_key_event(&mut self, key_event: KeyEvent) {
+        // Handle plan approval keys
+        if let Some(ref mut plan_cell) = self.active_plan_cell {
+            if plan_cell.is_pending() {
+                match key_event {
+                    KeyEvent {
+                        code: KeyCode::Char('a') | KeyCode::Char('A'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } => {
+                        // Approve plan
+                        let plan_id = plan_cell.plan.plan_id.clone();
+                        self.codex_op_tx
+                            .send(Op::PlanApproval {
+                                plan_id,
+                                decision: codex_core::protocol::PlanDecision::Approve,
+                                feedback: None,
+                            })
+                            .ok();
+                        return;
+                    }
+                    KeyEvent {
+                        code: KeyCode::Char('r') | KeyCode::Char('R'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } => {
+                        // Request changes - for now, just reject
+                        // Future: Could open text input modal for detailed feedback
+                        let plan_id = plan_cell.plan.plan_id.clone();
+                        self.codex_op_tx
+                            .send(Op::PlanApproval {
+                                plan_id,
+                                decision: codex_core::protocol::PlanDecision::RequestChanges,
+                                feedback: Some("User requested changes".to_string()),
+                            })
+                            .ok();
+                        return;
+                    }
+                    KeyEvent {
+                        code: KeyCode::Char('x') | KeyCode::Char('X'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } => {
+                        // Reject plan
+                        let plan_id = plan_cell.plan.plan_id.clone();
+                        self.codex_op_tx
+                            .send(Op::PlanApproval {
+                                plan_id,
+                                decision: codex_core::protocol::PlanDecision::Reject,
+                                feedback: None,
+                            })
+                            .ok();
+                        plan_cell.reject();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Handle critic approval keys
+        if let Some(ref mut critic_cell) = self.active_critic_cell {
+            if critic_cell.is_pending_intervention() {
+                match key_event {
+                    KeyEvent {
+                        code: KeyCode::Char('c') | KeyCode::Char('C'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } if !key_event.modifiers.contains(KeyModifiers::CONTROL) => {
+                        // Continue anyway
+                        self.codex_op_tx
+                            .send(Op::CriticApproval {
+                                id: "critic-intervention".to_string(),
+                                decision: codex_core::protocol::CriticDecision::ContinueAnyway,
+                            })
+                            .ok();
+                        critic_cell.approve();
+                        self.bottom_pane.set_task_running(true);
+                        return;
+                    }
+                    KeyEvent {
+                        code: KeyCode::Char('a') | KeyCode::Char('A'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } => {
+                        // Abort turn
+                        self.codex_op_tx
+                            .send(Op::CriticApproval {
+                                id: "critic-intervention".to_string(),
+                                decision: codex_core::protocol::CriticDecision::AbortTurn,
+                            })
+                            .ok();
+                        critic_cell.approve();
+                        return;
+                    }
+                    KeyEvent {
+                        code: KeyCode::Char('f') | KeyCode::Char('F'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    } => {
+                        // Fix and retry
+                        self.codex_op_tx
+                            .send(Op::CriticApproval {
+                                id: "critic-intervention".to_string(),
+                                decision: codex_core::protocol::CriticDecision::RetryWithFix,
+                            })
+                            .ok();
+                        critic_cell.approve();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         match key_event {
             KeyEvent {
                 code: KeyCode::Char('c'),
@@ -1420,6 +1541,82 @@ impl ChatWidget {
                 self.on_entered_review_mode(review_request)
             }
             EventMsg::ExitedReviewMode(review) => self.on_exited_review_mode(review),
+            EventMsg::CriticReviewBegin(_) => {
+                // Critic reviewing - widgets handle display
+            }
+            EventMsg::CriticReviewComplete(ev) => {
+                info!("Critic review complete: {:?}", ev.severity);
+                let critic_cell = crate::critic_cell::CriticCell::new(ev);
+
+                // Add to transcript so it shows in history
+                self.app_event_tx
+                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
+                        critic_cell.clone(),
+                    )));
+
+                self.active_critic_cell = Some(critic_cell);
+            }
+            EventMsg::CriticInterventionRequired(ev) => {
+                info!("Critic intervention required: {:?}", ev.severity);
+                let critic_cell =
+                    crate::critic_cell::CriticCell::from_intervention(ev.findings, ev.severity);
+
+                // Add to transcript so it shows in history
+                self.app_event_tx
+                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
+                        critic_cell.clone(),
+                    )));
+
+                self.active_critic_cell = Some(critic_cell);
+                self.bottom_pane.set_task_running(false);
+            }
+            EventMsg::PlanGenerationBegin(_) => {
+                self.bottom_pane.set_task_running(true);
+            }
+            EventMsg::PlanProposed(plan) => {
+                info!("Plan proposed: {} steps", plan.steps.len());
+                let plan_cell = crate::plan_cell::PlanCell::new(plan);
+
+                // Add to transcript so it shows in history
+                self.app_event_tx
+                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
+                        plan_cell.clone(),
+                    )));
+
+                self.active_plan_cell = Some(plan_cell);
+                self.bottom_pane.set_task_running(false);
+            }
+            EventMsg::PlanApproved(_) => {
+                if let Some(ref mut cell) = self.active_plan_cell {
+                    cell.approve();
+                    cell.start_executing();
+                }
+                self.bottom_pane.set_task_running(true);
+            }
+            EventMsg::PlanStepComplete(ev) => {
+                info!("Step {} complete", ev.step_id);
+                if let Some(ref mut cell) = self.active_plan_cell {
+                    if let Some(num_str) = ev.step_id.strip_prefix("step-") {
+                        if let Ok(num) = num_str.parse::<usize>() {
+                            cell.update_progress(num);
+                        }
+                    }
+                }
+            }
+            EventMsg::PlanExecutionComplete(ev) => {
+                info!(
+                    "Plan complete: {}/{} steps",
+                    ev.steps_completed,
+                    ev.steps_completed + ev.steps_failed
+                );
+                if let Some(ref mut cell) = self.active_plan_cell {
+                    cell.approval_state = crate::plan_cell::PlanApprovalState::Complete {
+                        succeeded: ev.steps_completed,
+                        failed: ev.steps_failed,
+                    };
+                }
+                self.bottom_pane.set_task_running(false);
+            }
         }
     }
 
@@ -1988,6 +2185,29 @@ impl WidgetRef for &ChatWidget {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
         let [_, active_cell_area, bottom_pane_area] = self.layout_areas(area);
         (&self.bottom_pane).render(bottom_pane_area, buf);
+
+        // Render plan cell if active
+        if !active_cell_area.is_empty()
+            && let Some(ref plan_cell) = self.active_plan_cell
+        {
+            let mut area = active_cell_area;
+            area.y = area.y.saturating_add(1);
+            area.height = area.height.saturating_sub(1);
+            plan_cell.render(area, buf);
+            return; // Plan cell takes precedence
+        }
+
+        // Render critic cell if active
+        if !active_cell_area.is_empty()
+            && let Some(ref critic_cell) = self.active_critic_cell
+        {
+            let mut area = active_cell_area;
+            area.y = area.y.saturating_add(1);
+            area.height = area.height.saturating_sub(1);
+            critic_cell.render(area, buf);
+            return; // Critic cell takes precedence when intervention needed
+        }
+
         if !active_cell_area.is_empty()
             && let Some(cell) = &self.active_cell
         {

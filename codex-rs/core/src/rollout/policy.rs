@@ -69,6 +69,14 @@ pub(crate) fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::McpListToolsResponse(_)
         | EventMsg::ListCustomPromptsResponse(_)
         | EventMsg::PlanUpdate(_)
+        | EventMsg::CriticReviewBegin(_)
+        | EventMsg::CriticReviewComplete(_)
+        | EventMsg::PlanGenerationBegin(_)
+        | EventMsg::PlanProposed(_)
+        | EventMsg::PlanApproved(_)
+        | EventMsg::PlanStepComplete(_)
+        | EventMsg::PlanExecutionComplete(_)
+        | EventMsg::CriticInterventionRequired(_)
         | EventMsg::ShutdownComplete
         | EventMsg::ConversationPath(_) => false,
     }

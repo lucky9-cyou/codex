@@ -176,6 +176,25 @@ pub enum Op {
 
     /// Request to shut down codex instance.
     Shutdown,
+
+    /// Request planner to generate a plan from user task
+    GeneratePlan {
+        task_description: String,
+        context: Option<PlanningContext>,
+    },
+
+    /// User feedback on proposed plan
+    PlanApproval {
+        plan_id: String,
+        decision: PlanDecision,
+        feedback: Option<String>,
+    },
+
+    /// Critic approval decision
+    CriticApproval {
+        id: String,
+        decision: CriticDecision,
+    },
 }
 
 /// Determines the conditions under which the user is consulted to approve
@@ -519,11 +538,175 @@ pub enum EventMsg {
 
     /// Exited review mode with an optional final result to apply.
     ExitedReviewMode(ExitedReviewModeEvent),
+
+    /// Critic agent has started reviewing the last turn.
+    CriticReviewBegin(CriticReviewBeginEvent),
+
+    /// Critic agent has completed its review.
+    CriticReviewComplete(CriticReviewCompleteEvent),
+
+    /// Planner has started generating a plan
+    PlanGenerationBegin(PlanGenerationBeginEvent),
+
+    /// Planner has generated a plan (awaiting approval)
+    PlanProposed(PlanProposedEvent),
+
+    /// Plan was approved and execution begins
+    PlanApproved(PlanApprovedEvent),
+
+    /// Plan step completed
+    PlanStepComplete(PlanStepCompleteEvent),
+
+    /// Entire plan execution finished
+    PlanExecutionComplete(PlanExecutionCompleteEvent),
+
+    /// Critic requires user intervention before continuing
+    CriticInterventionRequired(CriticInterventionRequiredEvent),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS)]
 pub struct ExitedReviewModeEvent {
     pub review_output: Option<ReviewOutputEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CriticReviewBeginEvent {
+    /// The submission ID of the turn being reviewed
+    pub reviewed_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CriticReviewCompleteEvent {
+    /// The submission ID of the turn that was reviewed
+    pub reviewed_turn_id: String,
+    /// Critic's findings / commentary text
+    pub findings: String,
+    /// Severity level if one was determined
+    pub severity: Option<CriticSeverity>,
+    /// Whether the critic recommends pausing for user intervention
+    pub requires_intervention: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum CriticSeverity {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PlanDecision {
+    Approve,
+    RequestChanges,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CriticDecision {
+    ContinueAnyway,
+    AbortTurn,
+    RetryWithFix,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanningContext {
+    pub relevant_files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<String>,
+    pub recent_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanGenerationBeginEvent {
+    pub plan_id: String,
+    pub task_description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanProposedEvent {
+    pub plan_id: String,
+    pub task_description: String,
+    pub steps: Vec<PlanStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_duration: Option<String>,
+    pub risks: Vec<String>,
+    pub iteration: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanStep {
+    pub id: String,
+    pub description: String,
+    pub step_type: StepType,
+    pub estimated_complexity: Complexity,
+    pub dependencies: Vec<String>,
+    pub validation_criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum StepType {
+    Research,
+    Design,
+    Implement,
+    Test,
+    Refactor,
+    Document,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Complexity {
+    Trivial,
+    Simple,
+    Moderate,
+    Complex,
+    VeryComplex,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanApprovedEvent {
+    pub plan_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanStepCompleteEvent {
+    pub plan_id: String,
+    pub step_id: String,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanExecutionCompleteEvent {
+    pub plan_id: String,
+    pub steps_completed: usize,
+    pub steps_failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CriticInterventionRequiredEvent {
+    pub reviewed_turn_id: String,
+    pub findings: String,
+    pub severity: CriticSeverity,
 }
 
 // Individual event payload types matching each `EventMsg` variant.

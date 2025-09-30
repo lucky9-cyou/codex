@@ -241,6 +241,68 @@ pub struct Tui {
     pub notifications: Notifications,
 }
 
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct CriticAgentToml {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub prompt_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_tool_usage: bool,
+    #[serde(default)]
+    pub auto_pause_on_findings: bool,
+    #[serde(default)]
+    pub intervention_priority: Option<CriticPriority>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CriticPriority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct PlannerAgentToml {
+    #[serde(default = "default_planner_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt_path: Option<PathBuf>,
+    #[serde(default = "default_require_approval")]
+    pub require_approval: bool,
+    #[serde(default = "default_max_iterations")]
+    pub max_iterations: u8,
+    #[serde(default)]
+    pub auto_expand_subtasks: bool,
+}
+
+fn default_require_approval() -> bool {
+    true
+}
+
+fn default_max_iterations() -> u8 {
+    3
+}
+
+fn default_planner_enabled() -> bool {
+    false // Explicitly default to false unless user enables
+}
+
+impl CriticPriority {
+    pub fn as_numeric(self) -> u8 {
+        match self {
+            CriticPriority::P0 => 0,
+            CriticPriority::P1 => 1,
+            CriticPriority::P2 => 2,
+            CriticPriority::P3 => 3,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct SandboxWorkspaceWrite {
     #[serde(default)]

@@ -1273,6 +1273,11 @@ fn derive_config_from_params(
         include_view_image_tool: None,
         show_raw_agent_reasoning: None,
         tools_web_search_request: None,
+        critic_agent_enabled: None,
+        critic_agent_prompt_path: None,
+        critic_agent_allow_tool_usage: None,
+        critic_agent_auto_pause_on_findings: None,
+        critic_agent_intervention_priority: None,
     };
 
     let cli_overrides = cli_overrides
