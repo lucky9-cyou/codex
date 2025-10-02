@@ -32,7 +32,10 @@ pub fn create_config_summary_entries(config: &Config) -> Vec<(&'static str, Stri
     if config.planner_agent.enabled {
         entries.push((
             "planner",
-            format!("enabled (approval: {})", config.planner_agent.require_approval),
+            format!(
+                "enabled (approval: {})",
+                config.planner_agent.require_approval
+            ),
         ));
     }
 
@@ -43,7 +46,10 @@ pub fn create_config_summary_entries(config: &Config) -> Vec<(&'static str, Stri
             .intervention_priority
             .map(|p| format!("{:?}", p))
             .unwrap_or_else(|| "advisory".to_string());
-        entries.push(("critic", format!("enabled (threshold: {})", intervention_str)));
+        entries.push((
+            "critic",
+            format!("enabled (threshold: {})", intervention_str),
+        ));
     }
 
     entries

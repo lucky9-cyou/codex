@@ -269,7 +269,19 @@ async fn call_planner_model(
             ResponseEvent::Completed { .. } => {
                 break;
             }
-            ResponseEvent::OutputItemDone(_) | ResponseEvent::Created => {
+            ResponseEvent::OutputItemDone(item) => {
+                if let ResponseItem::Message { content, .. } = item {
+                    for piece in content {
+                        match piece {
+                            ContentItem::OutputText { text } | ContentItem::InputText { text } => {
+                                accumulated_text.push_str(&text);
+                            }
+                            ContentItem::InputImage { .. } => {}
+                        }
+                    }
+                }
+            }
+            ResponseEvent::Created => {
                 // Ignore
             }
             ResponseEvent::ReasoningSummaryDelta(_)

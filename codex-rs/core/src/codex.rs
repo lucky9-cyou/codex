@@ -210,8 +210,10 @@ impl Codex {
         let conversation_id = session.conversation_id;
 
         // This task will run until Op::Shutdown is received.
-        error!("🚀 Spawning submission_loop with config: planner={}, critic={}", 
-               config.planner_agent.enabled, config.critic_agent.enabled);
+        error!(
+            "🚀 Spawning submission_loop with config: planner={}, critic={}",
+            config.planner_agent.enabled, config.critic_agent.enabled
+        );
         tokio::spawn(submission_loop(session, turn_context, config, rx_sub));
         let codex = Codex {
             next_id: AtomicU64::new(0),
@@ -1184,7 +1186,10 @@ async fn submission_loop(
     // To break out of this loop, send Op::Shutdown.
     while let Ok(sub) = rx_sub.recv().await {
         debug!(?sub, "Submission");
-        error!("🚨 SUBMISSION RECEIVED: {:?}", std::mem::discriminant(&sub.op));
+        error!(
+            "🚨 SUBMISSION RECEIVED: {:?}",
+            std::mem::discriminant(&sub.op)
+        );
         match sub.op {
             Op::Interrupt => {
                 sess.interrupt_task().await;
@@ -1279,7 +1284,10 @@ async fn submission_loop(
             }
             Op::UserInput { items } => {
                 // Check if planner is enabled and should handle this
-                info!("UserInput received, planner enabled: {}", config.planner_agent.enabled);
+                info!(
+                    "UserInput received, planner enabled: {}",
+                    config.planner_agent.enabled
+                );
                 if config.planner_agent.enabled && !items.is_empty() {
                     info!("Attempting to route to planner...");
                     // Extract text from items to send to planner
@@ -1329,7 +1337,10 @@ async fn submission_loop(
                                 continue;
                             }
                             Err(e) => {
-                                error!("Plan generation FAILED: {:?}, falling back to direct execution", e);
+                                error!(
+                                    "Plan generation FAILED: {:?}, falling back to direct execution",
+                                    e
+                                );
                                 // Fallback
                             }
                         }
@@ -1360,8 +1371,14 @@ async fn submission_loop(
                 final_output_json_schema,
             } => {
                 // Check if planner is enabled and should handle this
-                error!("🔥 DEBUG: UserTurn handler reached! Planner enabled: {}", config.planner_agent.enabled);
-                info!("UserTurn received, planner enabled: {}", config.planner_agent.enabled);
+                error!(
+                    "🔥 DEBUG: UserTurn handler reached! Planner enabled: {}",
+                    config.planner_agent.enabled
+                );
+                info!(
+                    "UserTurn received, planner enabled: {}",
+                    config.planner_agent.enabled
+                );
                 if config.planner_agent.enabled && !items.is_empty() {
                     info!("Attempting to route UserTurn to planner...");
                     // Extract text from items
@@ -1376,7 +1393,7 @@ async fn submission_loop(
 
                     if !task_description.is_empty() {
                         info!("Task description for planner: {}", task_description);
-                        
+
                         // Build a client for this turn with the provided model
                         let provider = turn_context.client.get_provider();
                         let auth_manager = turn_context.client.get_auth_manager();

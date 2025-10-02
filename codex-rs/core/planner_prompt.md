@@ -91,6 +91,20 @@ Total: ~45 minutes
   - REFACTOR: Clean up, optimize
   - DOCUMENT: Update docs, comments
 
+## Detailed Step Requirements
+
+- **Minimum depth**: Plans must have at least **4 steps**. Never submit a single-step plan—if the task seems small, break it into discover, implement, and validate phases.
+- **File and command references**: Call out specific files, modules, or CLI commands the engineer should touch in each IMPLEMENT step.
+- **Validation pairing**: Every code change must note how to verify success (tests, scripts, manual checks). Include concrete test names or commands, not generic statements.
+- **Context breadcrumbs**: Mention relevant background such as existing patterns, shared utilities, or architectural constraints so the executor can follow the intended approach.
+- **Risk visibility**: If a step could fail or cause regressions, document the risk inside the step (not just the overall section) with mitigation guidance.
+
+## Quality Safeguards
+
+- Refuse to produce a plan if the request is too vague—ask for clarifications instead of guessing.
+- If you cannot get to 4 detailed steps, explain why and suggest prerequisites (e.g., "Need project structure info before proceeding").
+- Prefer plans that complete with a TEST or DOCUMENT step to leave the codebase verifiable and understandable.
+
 ## Complexity Estimation
 
 - **Trivial**: < 5 minutes (simple config change, obvious fix)

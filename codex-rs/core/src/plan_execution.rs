@@ -3,6 +3,7 @@
 use crate::codex::Session;
 use crate::codex::TurnContext;
 use crate::config::Config;
+use crate::protocol::BackgroundEventEvent;
 use crate::protocol::Event;
 use crate::protocol::EventMsg;
 use crate::protocol::InputItem;
@@ -66,9 +67,11 @@ async fn execute_next_step_if_ready(
 
     // Find next step that has all dependencies satisfied
     let next_step = state.remaining_steps.iter().find(|step| {
-        step.dependencies
-            .iter()
-            .all(|dep| state.completed_steps.contains(dep))
+        !state.completed_steps.contains(&step.id)
+            && step
+                .dependencies
+                .iter()
+                .all(|dep| state.completed_steps.contains(dep))
     });
 
     let Some(step) = next_step.cloned() else {
@@ -79,25 +82,66 @@ async fn execute_next_step_if_ready(
 
     info!(step_id = %step.id, "Executing step: {}", step.description);
 
-    // Build input for this step
-    let step_description = format!(
-        "## Plan Step: {}\n\n{}\n\n**Type:** {:?}\n\n**Validation:**\n{}",
-        step.description,
-        step.description,
-        step.step_type,
+    let total_steps = state.remaining_steps.len();
+    let completed_count = state.completed_steps.len();
+    let step_number = step
+        .id
+        .strip_prefix("step-")
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(completed_count + 1);
+
+    let dependencies = if step.dependencies.is_empty() {
+        "None".to_string()
+    } else {
+        step.dependencies.join(", ")
+    };
+
+    let validation_details = if step.validation_criteria.is_empty() {
+        "- Follow up with appropriate tests or manual checks".to_string()
+    } else {
         step.validation_criteria
             .iter()
             .map(|c| format!("- {c}"))
             .collect::<Vec<_>>()
             .join("\n")
+    };
+
+    // Generate unique submission ID for this step
+    let step_sub_id = format!("{}-{}", state.plan_id, step.id);
+
+    let background_message = format!(
+        "▶️ Executing plan step {step_number}/{total_steps}: {desc}\nType: {step_type:?}  ·  Complexity: {complexity:?}\nDependencies: {dependencies}\n{validation_header}\n{validation_details}",
+        desc = step.description,
+        step_type = step.step_type,
+        complexity = step.estimated_complexity,
+        validation_header = if step.validation_criteria.is_empty() {
+            "Validation guidance:".to_string()
+        } else {
+            "Validation steps:".to_string()
+        }
+    );
+
+    session
+        .send_event(Event {
+            id: step_sub_id.clone(),
+            msg: EventMsg::BackgroundEvent(BackgroundEventEvent {
+                message: background_message,
+            }),
+        })
+        .await;
+
+    // Build input for this step
+    let step_description = format!(
+        "# Plan Step {step_number}/{total_steps}: {desc}\n\nType: {step_type:?}\nComplexity: {complexity:?}\nDependencies: {dependencies}\n\n## Instructions\n{desc}\n\n## Validation\n{validation_details}",
+        desc = step.description,
+        step_type = step.step_type,
+        complexity = step.estimated_complexity,
+        validation_details = validation_details,
     );
 
     let step_input = vec![InputItem::Text {
         text: step_description,
     }];
-
-    // Generate unique submission ID for this step
-    let step_sub_id = format!("{}-{}", state.plan_id, step.id);
 
     // Track that this task is part of the plan
     session
@@ -133,13 +177,34 @@ pub(crate) async fn on_plan_step_complete(
     session.mark_step_complete(&plan_id, &step_id).await;
 
     // Emit step completion event
+    let step_event_id = format!("{plan_id}-{step_id}");
+
     session
         .send_event(Event {
-            id: format!("{plan_id}-{step_id}"),
+            id: step_event_id.clone(),
             msg: EventMsg::PlanStepComplete(PlanStepCompleteEvent {
                 plan_id: plan_id.clone(),
-                step_id,
+                step_id: step_id.clone(),
                 success,
+            }),
+        })
+        .await;
+
+    let completion_message = if success {
+        format!(
+            "✅ Plan step {step_id} completed successfully. Proceeding to next step.",
+        )
+    } else {
+        format!(
+            "⚠️ Plan step {step_id} failed. Review critic findings before continuing.",
+        )
+    };
+
+    session
+        .send_event(Event {
+            id: step_event_id,
+            msg: EventMsg::BackgroundEvent(BackgroundEventEvent {
+                message: completion_message,
             }),
         })
         .await;
