@@ -1692,7 +1692,8 @@ impl ChatWidget {
                 self.bottom_pane
                     .update_status_header("Executing approved plan".to_string());
                 self.bottom_pane.set_task_running(true);
-                self.request_redraw();
+                // Don't request redraw to avoid viewport shift
+                // The plan cell will update on next natural frame
             }
             EventMsg::PlanStepComplete(ev) => {
                 info!("Step {} complete", ev.step_id);
@@ -1708,7 +1709,7 @@ impl ChatWidget {
                             // All steps completed - but wait for PlanExecutionComplete
                             cell.update_progress(cell.plan.steps.len());
                         }
-                        self.request_redraw();
+                        // Don't request redraw to avoid viewport jump
                     }
                 }
             }
