@@ -70,6 +70,32 @@ impl PlanCell {
         matches!(self.approval_state, PlanApprovalState::Pending)
     }
 
+    /// Calculate the desired height for rendering this plan cell
+    pub(crate) fn desired_height(&self) -> u16 {
+        // Base: title (1) + padding (2) + task line (1) + blank (1) + summary lines (2-3) + blank (1)
+        let mut height = 8u16;
+
+        // Add height for each step (1 line per step, +1 if dependencies)
+        for step in &self.plan.steps {
+            height += 1;
+            if !step.dependencies.is_empty() {
+                height += 1;
+            }
+        }
+
+        // Add height for risks if present
+        if !self.plan.risks.is_empty() {
+            height += 2; // "Risks:" header + blank
+            height += self.plan.risks.len() as u16;
+        }
+
+        // Add height for approval buttons if pending (2 lines)
+        // Always reserve this space to keep viewport stable during state transitions
+        height += 2;
+
+        height
+    }
+
     pub(crate) fn render(&self, area: Rect, buf: &mut Buffer) {
         let (title, border_color) = match &self.approval_state {
             PlanApprovalState::Pending => (
@@ -90,7 +116,7 @@ impl PlanCell {
                 current_step,
                 total_steps,
             } => (
-                format!("📋 Plan - Executing ({current_step}/{total_steps})"),
+                format!("📋 Plan - Executing Step {current_step}/{total_steps}"),
                 ratatui::style::Color::Yellow,
             ),
             PlanApprovalState::Complete { succeeded, failed } => (
@@ -142,7 +168,16 @@ impl PlanCell {
             let step_type_str = format!("[{:?}] ", step.step_type).cyan();
             let complexity_indicator = complexity_icon(&step.estimated_complexity);
 
+            // Highlight current step when executing
+            let step_marker = if matches!(&self.approval_state, PlanApprovalState::Executing { current_step, .. } if *current_step == idx + 1)
+            {
+                "➤ ".yellow().bold()
+            } else {
+                "  ".into()
+            };
+
             lines.push(Line::from(vec![
+                step_marker,
                 step_prefix.dim(),
                 step_type_str,
                 complexity_indicator,

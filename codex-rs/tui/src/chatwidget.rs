@@ -841,15 +841,49 @@ impl ChatWidget {
     }
 
     fn layout_areas(&self, area: Rect) -> [Rect; 3] {
-        let bottom_min = self.bottom_pane.desired_height(area.width).min(area.height);
-        let remaining = area.height.saturating_sub(bottom_min);
+        tracing::debug!(
+            "layout_areas: total_height={}, plan_cell={}, critic_cell={}",
+            area.height,
+            self.active_plan_cell.is_some(),
+            self.active_critic_cell.is_some()
+        );
 
-        let active_desired = self
-            .active_cell
-            .as_ref()
-            .map_or(0, |c| c.desired_height(area.width) + 1);
-        let active_height = active_desired.min(remaining);
-        // Note: no header area; remaining is not used beyond computing active height.
+        // When plan/critic is active, prioritize giving them space over bottom pane
+        let (active_height, bottom_min) =
+            if self.active_plan_cell.is_some() || self.active_critic_cell.is_some() {
+                // Calculate actual plan cell desired height
+                let plan_desired = self
+                    .active_plan_cell
+                    .as_ref()
+                    .map_or(20, |p| p.desired_height() + 2); // +2 for spacing
+
+                // Reserve minimum 8 lines for bottom pane
+                let min_bottom = 8u16;
+
+                // Give plan what it needs, but cap at reasonable max
+                let plan_height = plan_desired
+                    .min(area.height.saturating_sub(min_bottom))
+                    .max(10); // Minimum 10 lines for plan
+
+                // Bottom gets remaining space, minimum 8 lines
+                let bottom_height = area.height.saturating_sub(plan_height).max(min_bottom);
+                (plan_height, bottom_height)
+            } else {
+                // Normal mode: bottom pane requests height, active cell gets remainder
+                let bottom_desired = self.bottom_pane.desired_height(area.width).min(area.height);
+                let remaining = area.height.saturating_sub(bottom_desired);
+                let active_desired = self
+                    .active_cell
+                    .as_ref()
+                    .map_or(0, |c| c.desired_height(area.width) + 1);
+                (active_desired.min(remaining), bottom_desired)
+            };
+
+        tracing::debug!(
+            "layout_areas: active_height={}, bottom_min={}",
+            active_height,
+            bottom_min
+        );
 
         let header_height = 0u16;
 
@@ -986,11 +1020,31 @@ impl ChatWidget {
     }
 
     pub fn desired_height(&self, width: u16) -> u16 {
-        self.bottom_pane.desired_height(width)
+        let base_height = self.bottom_pane.desired_height(width)
             + self
                 .active_cell
                 .as_ref()
-                .map_or(0, |c| c.desired_height(width) + 1)
+                .map_or(0, |c| c.desired_height(width) + 1);
+
+        // When plan/critic is active, request additional height for the overlay
+        if self.active_plan_cell.is_some() || self.active_critic_cell.is_some() {
+            // Add adaptive height based on plan cell content
+            let plan_height = self
+                .active_plan_cell
+                .as_ref()
+                .map_or(20, |p| p.desired_height());
+            // Don't double-count if active_cell is also present
+            let active_cell_height = self
+                .active_cell
+                .as_ref()
+                .map_or(0, |c| c.desired_height(width) + 1);
+            self.bottom_pane
+                .desired_height(width)
+                .saturating_add(plan_height)
+                .saturating_add(active_cell_height)
+        } else {
+            base_height
+        }
     }
 
     pub(crate) fn handle_key_event(&mut self, key_event: KeyEvent) {
@@ -1012,6 +1066,12 @@ impl ChatWidget {
                                 feedback: None,
                             })
                             .ok();
+                        // Update local state immediately for UI responsiveness
+                        plan_cell.approve();
+                        self.bottom_pane.update_status_header(
+                            "Plan approved, waiting for execution to begin".to_string(),
+                        );
+                        self.request_redraw();
                         return;
                     }
                     KeyEvent {
@@ -1029,6 +1089,14 @@ impl ChatWidget {
                                 feedback: Some("User requested changes".to_string()),
                             })
                             .ok();
+                        // Move to history since we're requesting changes
+                        if let Some(plan) = self.active_plan_cell.take() {
+                            self.app_event_tx
+                                .send(AppEvent::InsertHistoryCell(Box::new(plan)));
+                        }
+                        self.bottom_pane
+                            .update_status_header("Plan changes requested".to_string());
+                        self.request_redraw();
                         return;
                     }
                     KeyEvent {
@@ -1046,6 +1114,14 @@ impl ChatWidget {
                             })
                             .ok();
                         plan_cell.reject();
+                        // Move to history since plan is rejected
+                        if let Some(plan) = self.active_plan_cell.take() {
+                            self.app_event_tx
+                                .send(AppEvent::InsertHistoryCell(Box::new(plan)));
+                        }
+                        self.bottom_pane
+                            .update_status_header("Plan rejected".to_string());
+                        self.request_redraw();
                         return;
                     }
                     _ => {}
@@ -1070,7 +1146,13 @@ impl ChatWidget {
                             })
                             .ok();
                         critic_cell.approve();
+                        // Move critic cell to history and clear active state
+                        if let Some(critic) = self.active_critic_cell.take() {
+                            self.app_event_tx
+                                .send(AppEvent::InsertHistoryCell(Box::new(critic)));
+                        }
                         self.bottom_pane.set_task_running(true);
+                        self.request_redraw();
                         return;
                     }
                     KeyEvent {
@@ -1086,6 +1168,12 @@ impl ChatWidget {
                             })
                             .ok();
                         critic_cell.approve();
+                        // Move critic cell to history and clear active state
+                        if let Some(critic) = self.active_critic_cell.take() {
+                            self.app_event_tx
+                                .send(AppEvent::InsertHistoryCell(Box::new(critic)));
+                        }
+                        self.request_redraw();
                         return;
                     }
                     KeyEvent {
@@ -1101,6 +1189,12 @@ impl ChatWidget {
                             })
                             .ok();
                         critic_cell.approve();
+                        // Move critic cell to history and clear active state
+                        if let Some(critic) = self.active_critic_cell.take() {
+                            self.app_event_tx
+                                .send(AppEvent::InsertHistoryCell(Box::new(critic)));
+                        }
+                        self.request_redraw();
                         return;
                     }
                     _ => {}
@@ -1548,58 +1642,73 @@ impl ChatWidget {
                 info!("Critic review complete: {:?}", ev.severity);
                 let critic_cell = crate::critic_cell::CriticCell::new(ev);
 
-                // Add to transcript so it shows in history
-                self.app_event_tx
-                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
-                        critic_cell.clone(),
-                    )));
-
-                self.active_critic_cell = Some(critic_cell);
+                // If intervention required, keep as active for approval; otherwise add to history
+                if critic_cell.requires_intervention {
+                    self.active_critic_cell = Some(critic_cell);
+                    self.request_redraw();
+                } else {
+                    self.app_event_tx
+                        .send(AppEvent::InsertHistoryCell(Box::new(critic_cell)));
+                }
             }
             EventMsg::CriticInterventionRequired(ev) => {
                 info!("Critic intervention required: {:?}", ev.severity);
                 let critic_cell =
                     crate::critic_cell::CriticCell::from_intervention(ev.findings, ev.severity);
 
-                // Add to transcript so it shows in history
-                self.app_event_tx
-                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
-                        critic_cell.clone(),
-                    )));
-
+                // Keep as active for user approval
                 self.active_critic_cell = Some(critic_cell);
                 self.bottom_pane.set_task_running(false);
+                self.request_redraw();
             }
             EventMsg::PlanGenerationBegin(_) => {
                 self.bottom_pane.set_task_running(true);
+                self.bottom_pane
+                    .update_status_header("Planning task – awaiting proposal".to_string());
             }
             EventMsg::PlanProposed(plan) => {
                 info!("Plan proposed: {} steps", plan.steps.len());
-                let plan_cell = crate::plan_cell::PlanCell::new(plan);
+                let plan_cell = crate::plan_cell::PlanCell::new(plan.clone());
 
-                // Add to transcript so it shows in history
-                self.app_event_tx
-                    .send(crate::app_event::AppEvent::InsertHistoryCell(Box::new(
-                        plan_cell.clone(),
-                    )));
+                self.bottom_pane.update_status_header(
+                    "Plan ready — press A to approve, R to request changes, X to reject"
+                        .to_string(),
+                );
 
+                // Keep plan cell active for approval - will move to history after approval/rejection
+                // Clear any active exec cell so plan approval takes precedence
+                self.flush_active_cell();
                 self.active_plan_cell = Some(plan_cell);
                 self.bottom_pane.set_task_running(false);
+                // Clear queued messages so plan overlay is fully visible
+                self.bottom_pane.set_queued_user_messages(vec![]);
+                self.request_redraw();
             }
             EventMsg::PlanApproved(_) => {
                 if let Some(ref mut cell) = self.active_plan_cell {
                     cell.approve();
                     cell.start_executing();
                 }
+                self.bottom_pane
+                    .update_status_header("Executing approved plan".to_string());
                 self.bottom_pane.set_task_running(true);
+                self.request_redraw();
             }
             EventMsg::PlanStepComplete(ev) => {
                 info!("Step {} complete", ev.step_id);
                 if let Some(ref mut cell) = self.active_plan_cell {
-                    if let Some(num_str) = ev.step_id.strip_prefix("step-") {
-                        if let Ok(num) = num_str.parse::<usize>() {
-                            cell.update_progress(num);
+                    // Find the step index by matching step ID
+                    if let Some(step_idx) = cell.plan.steps.iter().position(|s| s.id == ev.step_id)
+                    {
+                        // Update progress to next step (step_idx + 2 because we've completed step_idx + 1)
+                        let next_step = step_idx + 2;
+                        if next_step <= cell.plan.steps.len() {
+                            cell.update_progress(next_step);
+                        } else {
+                            // All steps completed - but wait for PlanExecutionComplete
+                            cell.update_progress(cell.plan.steps.len());
                         }
+                        self.request_redraw();
                     }
                 }
             }
@@ -1616,6 +1725,14 @@ impl ChatWidget {
                     };
                 }
                 self.bottom_pane.set_task_running(false);
+                self.bottom_pane
+                    .update_status_header("Plan execution complete".to_string());
+                // Move plan cell to history after completion and clear active state
+                if let Some(plan_cell) = self.active_plan_cell.take() {
+                    self.app_event_tx
+                        .send(AppEvent::InsertHistoryCell(Box::new(plan_cell)));
+                }
+                self.request_redraw();
             }
         }
     }
@@ -2186,13 +2303,29 @@ impl WidgetRef for &ChatWidget {
         let [_, active_cell_area, bottom_pane_area] = self.layout_areas(area);
         (&self.bottom_pane).render(bottom_pane_area, buf);
 
+        // Debug: log what we're about to render
+        if self.active_plan_cell.is_some() {
+            tracing::debug!(
+                "Plan cell present! active_cell_area: {:?}, is_empty: {}, width: {}, height: {}",
+                active_cell_area,
+                active_cell_area.is_empty(),
+                active_cell_area.width,
+                active_cell_area.height
+            );
+        }
+
         // Render plan cell if active
-        if !active_cell_area.is_empty()
-            && let Some(ref plan_cell) = self.active_plan_cell
-        {
+        if let Some(ref plan_cell) = self.active_plan_cell {
+            if active_cell_area.is_empty() || active_cell_area.height == 0 {
+                tracing::warn!(
+                    "Plan cell active but area is empty! area: {:?}",
+                    active_cell_area
+                );
+            }
             let mut area = active_cell_area;
             area.y = area.y.saturating_add(1);
             area.height = area.height.saturating_sub(1);
+            tracing::debug!("Actually rendering plan cell at area: {:?}", area);
             plan_cell.render(area, buf);
             return; // Plan cell takes precedence
         }

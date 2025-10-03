@@ -318,6 +318,8 @@ fn make_chatwidget_manual() -> (
         codex_op_tx: op_tx,
         bottom_pane: bottom,
         active_cell: None,
+        active_plan_cell: None,
+        active_critic_cell: None,
         config: cfg.clone(),
         auth_manager,
         session_header: SessionHeader::new(cfg.model),
